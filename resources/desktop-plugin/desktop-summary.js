@@ -49,6 +49,17 @@ function matchDesktopOwner(rows, parentPid, dirs) {
     canon(owner.ExecutablePath) === canon(path.win32.join(dir, "Antigravity.exe"))) ? owner.ProcessId : null;
 }
 
+/** 瞬时失败（如启动高峰期 PowerShell / WMI 超时）时有限次退避重试；非桌面父链正常返回则立即结束。 */
+async function retryDesktopOwnerProbe(probeOnce, { attempts = 3, delayMs = 1500, sleepFn = sleep } = {}) {
+  for (let i = 0; i < attempts; i++) {
+    const res = await probeOnce();
+    if (res && res.pid) return res.pid;
+    if (!res || !res.retry) return null;
+    if (i < attempts - 1) await sleepFn(delayMs);
+  }
+  return null;
+}
+
 /** 获取父链只查询两个确切 PID 的四个身份属性，不枚举系统进程、不读命令行。失败只停用摘要桥。 */
 async function inspectDesktopOwner() {
   if (process.platform !== "win32" || !process.env.SystemRoot || !Number.isSafeInteger(process.ppid) || process.ppid <= 0) return null;
@@ -60,13 +71,14 @@ async function inspectDesktopOwner() {
     "$g=Get-CimInstance Win32_Process -Property $props -Filter ('ProcessId='+[uint32]$p.ParentProcessId)",
     "if(!$g -or $g.Name -ine 'Antigravity.exe'){return}", "@($p,$g) | Select-Object -Property $props | ConvertTo-Json -Compress"].join(";");
   const exe = path.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  return new Promise((resolve) => {
-    require("child_process").execFile(exe, ["-NoProfile", "-NoLogo", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
-      { timeout: 5000, maxBuffer: 16384, windowsHide: true, encoding: "utf8" }, (err, text) => {
-        if (err) return resolve(null);
-        try { resolve(matchDesktopOwner(JSON.parse(text), process.ppid, dirs)); } catch { resolve(null); }
+  const args = ["-NoProfile", "-NoLogo", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")];
+  return retryDesktopOwnerProbe(() => new Promise((resolve) => {
+    require("child_process").execFile(exe, args,
+      { timeout: 15000, maxBuffer: 16384, windowsHide: true, encoding: "utf8" }, (err, text) => {
+        if (err) return resolve({ pid: null, retry: true });
+        try { resolve({ pid: matchDesktopOwner(JSON.parse(text), process.ppid, dirs), retry: false }); } catch { resolve({ pid: null, retry: false }); }
       });
-  });
+  }));
 }
 
 /** 只接受本宿主的完整补丁；拒绝整笔越域写而非部分成功。空字段数组合法，绝不能回退默认。 */
@@ -269,4 +281,4 @@ function createDesktopSummary(opts = {}) {
   };
 }
 
-module.exports = { createDesktopSummary, resolveDataDir, matchDesktopOwner, KEYS, validateEach };
+module.exports = { createDesktopSummary, resolveDataDir, matchDesktopOwner, retryDesktopOwnerProbe, KEYS, validateEach };

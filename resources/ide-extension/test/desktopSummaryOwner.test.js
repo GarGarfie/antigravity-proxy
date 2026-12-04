@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const { createDesktopSummary, resolveDataDir, matchDesktopOwner } = require("../../desktop-plugin/desktop-summary");
+const { createDesktopSummary, resolveDataDir, matchDesktopOwner, retryDesktopOwnerProbe } = require("../../desktop-plugin/desktop-summary");
 const Core = require("../../shared/summary-core");
 
 function fixture(t) {
@@ -221,4 +221,34 @@ test("resolveUiLang：显式选择优先，auto 依次看翻译偏好、系统�
   assert.equal(Core.resolveUiLang("auto", "off", ""), "zh");
   assert.equal(Core.resolveUiLang(undefined, undefined, undefined), "zh");
   assert.equal(Core.sanitizeConfig({ clientUiLang: "fr" }).clientUiLang, "auto");
+});
+
+test("桌面所有者探测重试：瞬时超时自动退避重试，非桌面正常返回不重试", async () => {
+  let calls = 0;
+  const delays = [];
+  const ok = await retryDesktopOwnerProbe(async () => {
+    calls++;
+    return calls < 3 ? { pid: null, retry: true } : { pid: 17416, retry: false };
+  }, { attempts: 3, delayMs: 100, sleepFn: async (ms) => { delays.push(ms); } });
+  assert.equal(ok, 17416);
+  assert.equal(calls, 3);
+  assert.deepEqual(delays, [100, 100]);
+
+  let nonDesktopCalls = 0;
+  const nonDesktopDelays = [];
+  const miss = await retryDesktopOwnerProbe(async () => {
+    nonDesktopCalls++;
+    return { pid: null, retry: false };
+  }, { attempts: 3, delayMs: 100, sleepFn: async (ms) => { nonDesktopDelays.push(ms); } });
+  assert.equal(miss, null);
+  assert.equal(nonDesktopCalls, 1);
+  assert.deepEqual(nonDesktopDelays, []);
+
+  let failCalls = 0;
+  const exhausted = await retryDesktopOwnerProbe(async () => {
+    failCalls++;
+    return { pid: null, retry: true };
+  }, { attempts: 3, delayMs: 50, sleepFn: async () => {} });
+  assert.equal(exhausted, null);
+  assert.equal(failCalls, 3);
 });
